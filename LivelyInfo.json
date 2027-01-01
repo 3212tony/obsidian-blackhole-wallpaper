@@ -1,0 +1,14 @@
+{
+  "AppVersion": "2.2.1.0",
+  "Title": "Obsidian Titanium Geek-Tech v2.1.0 (Physics + Lensing + Audited)",
+  "Thumbnail": "bg_lm638p_1920x1200.png",
+  "Preview": "bg_lm638p_1920x1200.png",
+  "Desc": "Real 5K Wallhaven obsidian relief with plugged-in WebGL UV gravitational lensing, tilted Doppler accretion disk, Plummer softened black hole physics, strict unplugged basic mode, batched constellations, and fixed timestep accumulator.",
+  "Author": "TechDarkTheme",
+  "License": "Personal",
+  "Contact": "",
+  "Type": 1,
+  "FileName": "index.html",
+  "Arguments": "--audio --pause-event true",
+  "IsAbsolutePath": false
+}

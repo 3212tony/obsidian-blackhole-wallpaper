@@ -1,0 +1,2081 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Obsidian Starry Geek-Tech Live Wallpaper v2.1.0</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #050507;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
+    }
+    #stage {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      background: #050507;
+      touch-action: none;
+    }
+    #bg-gl {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    #bg-fallback {
+      position: absolute;
+      inset: 0;
+      display: none;
+      overflow: hidden;
+      background: #050507;
+    }
+    #bg-fallback img {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center center;
+      display: block;
+      image-rendering: -webkit-optimize-contrast;
+    }
+    #bg-fb-dark {
+      filter: brightness(0.32) contrast(1.25);
+    }
+    #bg-fb-lit {
+      filter: brightness(0.88) contrast(1.18);
+      -webkit-mask-image: radial-gradient(circle 0px at -999px -999px, #fff 0%, rgba(255,255,255,0.45) 45%, transparent 100%);
+      mask-image: radial-gradient(circle 0px at -999px -999px, #fff 0%, rgba(255,255,255,0.45) 45%, transparent 100%);
+    }
+    canvas#fx {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+      touch-action: none;
+    }
+    #edge-vignette {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background:
+        radial-gradient(ellipse at 62% 50%, rgba(5, 5, 7, 0.0) 46%, rgba(5, 5, 7, 0.36) 100%);
+    }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="bg-gl"></canvas>
+    <div id="bg-fallback">
+      <img id="bg-fb-dark" src="bg_lm638p_1920x1200.png" alt="" />
+      <img id="bg-fb-lit" src="bg_lm638p_1920x1200.png" alt="" />
+    </div>
+    <canvas id="fx"></canvas>
+    <div id="edge-vignette"></div>
+  </div>
+  <script>
+    (() => {
+      const bgCanvas = document.getElementById('bg-gl');
+      const bgFallback = document.getElementById('bg-fallback');
+      const bgFbDark = document.getElementById('bg-fb-dark');
+      const bgFbLit = document.getElementById('bg-fb-lit');
+      const canvas = document.getElementById('fx');
+      const ctx = canvas.getContext('2d', { alpha: true });
+
+      // All 3 backgrounds come from real 5K (5120x2880) Wallhaven images downsampled to native 1920x1200 PNG
+      const BG_FILES = [
+        'bg_lm638p_1920x1200.png',      // 0: Wallhaven lm638p 5K dark sculpted obsidian relief (default)
+        'bg_ogwe25_1920x1200.png',      // 1: Wallhaven ogwe25 5K real aerial canyon rock
+        'bg_relief_full_1920x1200.png'  // 2: Wallhaven l8rjvr 5K classic eroded obsidian relief
+      ];
+
+      const urlParams = new URLSearchParams(window.location.search);
+      const qBg = urlParams.get('bg');
+      const qEco = urlParams.get('eco');
+      const qDemoX = urlParams.get('demo_x');
+      const qDemoY = urlParams.get('demo_y');
+      const qHold = urlParams.get('demo_hold');
+
+      // ================================================================
+      // CONFIG & STRICT POWER MODE GATE
+      // Plugged-in (Perf) = full 60fps WebGL 3D relief + UV lensing + accretion disk + black hole physics
+      // Unplugged (Eco/Basic) = 30fps minimal ambient backdrop + simple gentle drifting stars only
+      // ================================================================
+      const cfg = {
+        powerMode: qEco === '1' ? 1 : (qEco === '0' ? 2 : 0), // 0 = Auto, 1 = Eco/Basic (30fps), 2 = Perf (60fps)
+        bgStyle: qBg !== null ? Math.max(0, Math.min(2, Number(qBg) || 0)) : 0,
+        lightIntensity: 0.80,    // 0.00..1.80 (restrained so stars & constellation lines stay crystal clear)
+        lightRadius: 1.05,       // 0.50..1.60
+        ambientBrightness: 0.45, // 0.15..1.20
+        starBrightness: 1.20,    // 0.30..1.80
+        starColorMix: 0.08,      // 0.00..1.00 (~8% delicate lavender-violet accent stars)
+        vortexStrength: 1.00,    // 0.00..1.50
+        audioSensitivity: 1.00,  // 0.00..1.50
+        parallaxStrength: 1.00   // 0.00..1.50
+      };
+
+      let isCharging = true;
+      let isEco = cfg.powerMode === 1;
+      let isLivelyPaused = false;
+      let isPageHidden = document.hidden;
+
+      function updatePowerMode() {
+        const nextEco = (cfg.powerMode === 1) ? true : (cfg.powerMode === 2 ? false : !isCharging);
+        if (nextEco === isEco) return;
+        isEco = nextEco;
+        if (isEco) {
+          // Immediately cancel heavy effects when unplugged
+          clearHoldTimer();
+          if (bh.state === 'holding' || bh.state === 'pending') {
+            bh.state = 'idle';
+          }
+          bh.charge = 0;
+          bh.strength = 0;
+          bh.radius = 0;
+          releaseAlpha = 0;
+          wakePool.length = 0;
+          meteors.length = 0;
+          rawBass = 0;
+          rawMid = 0;
+          audioBass = 0;
+          audioMid = 0;
+          for (let i = 0; i < stars.length; i++) {
+            stars[i].swallowState = 0;
+            stars[i].swallowAlpha = 1;
+          }
+        } else {
+          // Avoid spawning a stale meteor immediately after plugging back in
+          nextMeteorAt = simSec + 3.5 + Math.random() * 4.5;
+        }
+      }
+
+      if (navigator.getBattery && qEco === null) {
+        navigator.getBattery().then((bat) => {
+          isCharging = !!bat.charging;
+          updatePowerMode();
+          bat.addEventListener('chargingchange', () => {
+            isCharging = !!bat.charging;
+            updatePowerMode();
+          });
+        }).catch(() => {});
+      }
+
+      // ================================================================
+      // SIZING (DPR capped at 1.5, proportional star/node rescaling)
+      // ================================================================
+      let W = 0, H = 0, DPR = 1.0;
+      const stars = [];
+      const nodes = [];
+
+      function resize() {
+        const prevW = W;
+        const prevH = H;
+        W = Math.max(window.innerWidth, 1);
+        H = Math.max(window.innerHeight, 1);
+        DPR = Math.min(window.devicePixelRatio || 1, 1.5);
+
+        canvas.width = Math.round(W * DPR);
+        canvas.height = Math.round(H * DPR);
+        ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+        bgCanvas.width = Math.round(W * DPR);
+        bgCanvas.height = Math.round(H * DPR);
+        if (gl) gl.viewport(0, 0, bgCanvas.width, bgCanvas.height);
+
+        if (prevW > 0 && prevH > 0) {
+          const sx = W / prevW;
+          const sy = H / prevH;
+          for (let i = 0; i < stars.length; i++) {
+            stars[i].x *= sx;
+            stars[i].y *= sy;
+            stars[i].rx *= sx;
+            stars[i].ry *= sy;
+          }
+          for (let i = 0; i < nodes.length; i++) {
+            nodes[i].x *= sx;
+            nodes[i].y *= sy;
+            nodes[i].rx *= sx;
+            nodes[i].ry *= sy;
+          }
+          if (ptrX > -5000) {
+            ptrX *= sx;
+            ptrY *= sy;
+            smoothPtrX *= sx;
+            smoothPtrY *= sy;
+          }
+          if (bh.x > -5000) {
+            bh.x *= sx;
+            bh.y *= sy;
+          }
+        }
+      }
+
+      // ================================================================
+      // SINGLE SOURCE OF TRUTH: BLACK HOLE & INTERACTION STATE MACHINE
+      // States: 'idle' -> 'pending' -> 'holding' -> 'releasing' -> 'idle'
+      // ================================================================
+      const HOLD_DELAY_MS = 165;
+      const bh = {
+        state: 'idle',
+        x: -9999,
+        y: -9999,
+        radius: 0,           // Event horizon radius in CSS px (shared with WebGL!)
+        charge: 0,           // 0..1 hold build-up
+        strength: 0,         // 0..1 visual + lensing strength
+        tilt: 0.34,          // Accretion disk vertical squash (~70 deg inclination)
+        spin: 0,             // Smooth rotation angle
+        holdStartMs: 0,
+        downX: 0,
+        downY: 0,
+        timerId: 0
+      };
+      let releaseAlpha = 0;  // 0..1 smooth post-release orbital coast & spring ramp
+
+      function clearHoldTimer() {
+        if (bh.timerId) {
+          clearTimeout(bh.timerId);
+          bh.timerId = 0;
+        }
+      }
+
+      // ================================================================
+      // WEBGL ENGINE (On-demand single texture + UV Gravitational Lensing + Accretion Disk)
+      // Heavy effects auto-bypassed when u_eco > 0.5 (battery basic mode)
+      // ================================================================
+      let gl = null;
+      let glProg = null;
+      let activeTex = null;
+      let activeTexIdx = -1;
+      let activeTexSize = [1920, 1200];
+      let loadingTexIdx = -1;
+      let loadingImg = null;
+      let useFallbackBg = false;
+      const U = {};
+
+      const VS_SRC = `
+        attribute vec2 a_pos;
+        varying vec2 v_uv;
+        void main() {
+          v_uv = a_pos * 0.5 + 0.5;
+          v_uv.y = 1.0 - v_uv.y;
+          gl_Position = vec4(a_pos, 0.0, 1.0);
+        }
+      `;
+
+      const FS_SRC = `
+        precision highp float;
+        varying vec2 v_uv;
+
+        uniform sampler2D u_tex;
+        uniform vec2 u_res;
+        uniform vec2 u_texSize;
+        uniform vec2 u_mouse;         // normalized 0..1, top-left origin
+        uniform float u_lightPres;    // 0..1 smooth cursor light presence
+        uniform float u_lightInt;     // 0..1.8 intensity multiplier
+        uniform float u_lightRad;     // 0.5..1.6 radius multiplier
+        uniform float u_ambient;      // 0.15..1.2 ambient dark tone
+        uniform float u_audioBass;    // 0..1 low-frequency pulse
+        uniform float u_mode;         // 0 = lm638p, 1 = ogwe25 canyon, 2 = classic l8rjvr
+        uniform float u_eco;          // 1.0 = unplugged ultra-basic mode
+        uniform float u_violetMix;    // 0..1 subtle cool-lavender ridge sheen (#8E8CD8)
+
+        // Single-source-of-truth black hole uniforms
+        uniform vec2 u_bhPos;         // normalized 0..1, top-left origin
+        uniform float u_bhRadius;     // event horizon radius normalized by min(u_res.x, u_res.y)
+        uniform float u_bhStrength;   // 0..1
+        uniform float u_bhTilt;       // ~0.34
+        uniform float u_bhTime;       // animation phase
+
+        uniform vec4 u_rip0;
+        uniform vec4 u_rip1;
+
+        vec2 coverUv(vec2 uv) {
+          float scrAsp = u_res.x / max(u_res.y, 1.0);
+          float texAsp = u_texSize.x / max(u_texSize.y, 1.0);
+          vec2 c = uv;
+          if (scrAsp > texAsp) {
+            float sc = texAsp / scrAsp;
+            c.y = (uv.y - 0.5) * sc + 0.5;
+          } else {
+            float sc = scrAsp / texAsp;
+            c.x = (uv.x - 0.5) * sc + 0.5;
+          }
+          return clamp(c, 0.001, 0.999);
+        }
+
+        float lum(vec2 uv) {
+          vec3 c = texture2D(u_tex, uv).rgb;
+          return dot(c, vec3(0.299, 0.587, 0.114));
+        }
+
+        vec3 calcNormal(vec2 uv, float strength) {
+          vec2 px = 1.0 / u_texSize;
+          vec2 m = px * 2.4;
+          float dx = (lum(uv + vec2(m.x, 0.0)) - lum(uv - vec2(m.x, 0.0))) * 0.90;
+          float dy = (lum(uv + vec2(0.0, m.y)) - lum(uv - vec2(0.0, m.y))) * 0.90;
+          vec2 f = px * 1.25;
+          float fdx = (lum(uv + vec2(f.x, 0.0)) - lum(uv - vec2(f.x, 0.0))) * 0.85;
+          float fdy = (lum(uv + vec2(0.0, f.y)) - lum(uv - vec2(0.0, f.y))) * 0.85;
+          dx = mix(dx, fdx, 0.35);
+          dy = mix(dy, fdy, 0.35);
+          return normalize(vec3(-dx * strength, dy * strength, 1.0));
+        }
+
+        float rippleRing(vec2 p, vec4 rip, float aspect) {
+          if (rip.w <= 0.005) return 0.0;
+          vec2 d = (p - rip.xy) * vec2(aspect, 1.0);
+          float dist = length(d);
+          float band = 1.0 - smoothstep(0.0, 0.052, abs(dist - rip.z));
+          return band * rip.w;
+        }
+
+        void main() {
+          float aspect = u_res.x / max(u_res.y, 1.0);
+          float minDim = max(min(u_res.x, u_res.y), 1.0);
+
+          float isCanyon = step(0.5, u_mode) * step(u_mode, 1.5);
+          float isClassic = step(1.5, u_mode);
+          float leftQuiet = mix(0.54, 1.0, smoothstep(0.0, 0.42, v_uv.x));
+          float darkGamma = mix(mix(1.22, 2.45, isCanyon), 1.28, isClassic);
+          float ambGain   = mix(mix(0.76, 0.38, isCanyon), 0.90, isClassic) * u_ambient;
+
+          // ------------------------------------------------------------
+          // ECO / UNPLUGGED BASIC MODE: 1 single texture tap, zero heavy math
+          // ------------------------------------------------------------
+          if (u_eco > 0.5) {
+            vec2 baseUv = coverUv(v_uv);
+            float h0 = lum(baseUv);
+            float amb0 = pow(max(clamp(h0, 0.0, 1.0), 0.0001), darkGamma) * ambGain * 0.88 * leftQuiet;
+            vec3 c0 = vec3(0.012, 0.014, 0.018) + amb0 * vec3(0.84, 0.89, 0.95);
+            c0 = c0 / (1.0 + c0 * 1.15);
+            gl_FragColor = vec4(clamp(c0, 0.0, 1.0), 1.0);
+            return;
+          }
+
+          // ------------------------------------------------------------
+          // PLUGGED-IN PERFORMANCE MODE:
+          // Single-pass UV Gravitational Lensing (subtle, outer-windowed)
+          // ------------------------------------------------------------
+          vec2 sampleScreenUv = v_uv;
+          vec2 bhVecPx = (v_uv - u_bhPos) * u_res / minDim;
+          float bhDist = length(bhVecPx);
+          float rs = max(u_bhRadius, 0.0001);
+          float bhMask = 0.0;
+
+          if (u_bhStrength > 0.005 && u_bhRadius > 0.002) {
+            float lensFalloff = 1.0 - smoothstep(rs * 1.8, rs * 7.8, bhDist);
+            float warp = (u_bhStrength * rs * rs * 1.38) / max(bhDist * bhDist + rs * rs * 0.48, 0.0008);
+            vec2 warpUv = (bhVecPx * minDim / u_res) * warp * lensFalloff;
+            sampleScreenUv = clamp(v_uv - warpUv, 0.001, 0.999);
+            bhMask = 1.0 - smoothstep(rs * 0.88, rs * 1.05, bhDist);
+          }
+
+          vec2 uv = coverUv(sampleScreenUv);
+          float h = lum(uv);
+
+          float reliefScale = mix(mix(4.2, 2.8, isCanyon), 4.6, isClassic);
+          vec3 N = calcNormal(uv, reliefScale);
+          vec3 V = vec3(0.0, 0.0, 1.0);
+
+          // 1. DEEP OBSIDIAN UNLIT BASE
+          vec3 ambL = normalize(vec3(0.55, 0.42, 0.72));
+          float ambNdotL = max(dot(N, ambL), 0.0);
+          float ambLum = pow(max(clamp(h, 0.0, 1.0), 0.0001), darkGamma) * ambGain * (0.72 + 0.50 * ambNdotL) * leftQuiet;
+
+          if (u_audioBass > 0.01) {
+            float ridge = smoothstep(mix(0.06, 0.30, isCanyon), mix(0.32, 0.80, isCanyon), h);
+            ambLum += ridge * 0.055 * u_audioBass * (0.4 + 0.6 * leftQuiet);
+          }
+
+          vec3 baseColor = vec3(0.012, 0.014, 0.018) + ambLum * vec3(0.84, 0.89, 0.95);
+
+          // 2. RESTRAINED 3D CURSOR SPOTLIGHT
+          vec2 delta = sampleScreenUv - u_mouse;
+          vec2 aDelta = vec2(delta.x * aspect, delta.y);
+          float dist = length(aDelta);
+
+          float radCore = 0.22 * u_lightRad;
+          float radSpill = 0.46 * u_lightRad;
+          float core = exp(-(dist * dist) / max(radCore * radCore, 0.001));
+          float spill = exp(-(dist * dist) / max(radSpill * radSpill, 0.001));
+          float lightMask = clamp((core * 0.76 + spill * 0.32) * u_lightPres, 0.0, 1.0);
+
+          float lightZ = mix(0.30, 0.16, u_bhStrength);
+          vec3 L = normalize(vec3(-aDelta.x, aDelta.y, lightZ));
+          vec3 Hvec = normalize(L + V);
+          float NdotL = max(dot(N, L), 0.0);
+          float spec = pow(max(dot(N, Hvec), 0.0001), 12.0);
+
+          float liftGamma = mix(mix(0.56, 1.18, isCanyon), 0.54, isClassic);
+          float litGain   = mix(mix(0.56, 0.42, isCanyon), 0.66, isClassic) * u_lightInt;
+          float litTex = pow(max(clamp(h, 0.0, 1.0), 0.0001), liftGamma);
+
+          float litVal = litTex * litGain * (0.50 + 0.76 * NdotL);
+          float specVal = spec * mix(0.14, 0.08, isCanyon) * u_lightInt * smoothstep(0.03, 0.35, h);
+
+          float vSmooth = smoothstep(0.0, 0.04, u_violetMix);
+          vec3 baseLightTint = mix(vec3(0.72, 0.80, 0.88), vec3(0.88, 0.93, 0.98), clamp(NdotL * 0.75, 0.0, 1.0));
+          vec3 specTint = mix(vec3(0.90, 0.94, 0.99), vec3(0.83, 0.79, 0.99), clamp(u_violetMix * 0.58 + 0.14 * vSmooth, 0.0, 0.58));
+          vec3 litColor = litVal * mix(baseLightTint, vec3(0.78, 0.74, 0.96), clamp(u_violetMix * 0.28 + 0.06 * vSmooth, 0.0, 0.28))
+                        + specVal * specTint;
+
+          vec3 color = mix(baseColor, max(baseColor, litColor), lightMask);
+
+          // 3. CLICK RIPPLE RIDGE FLASH
+          float rWave = rippleRing(v_uv, u_rip0, aspect) + rippleRing(v_uv, u_rip1, aspect);
+          if (rWave > 0.005) {
+            color += (litTex * 0.28 + spec * 0.12) * rWave * clamp(u_lightInt, 0.35, 1.4) * vec3(0.82, 0.90, 0.98);
+          }
+
+          // 4. BLACK HOLE PHOTON RING + BACK-HALF TILTED ACCRETION DISK (Doppler Beaming)
+          // Aligned 100% with Canvas 2D event horizon!
+          if (u_bhStrength > 0.005 && u_bhRadius > 0.002) {
+            // Subtle gravitational shadow + lensed Einstein halo
+            float shadow = smoothstep(rs * 0.92, rs * 2.2, bhDist);
+            color *= mix(1.0, shadow, u_bhStrength * 0.62);
+
+            vec3 tintA = vec3(0.80, 0.86, 0.96);
+            vec3 tintV = vec3(0.70, 0.62, 0.96);
+            vec3 accent = mix(tintA, tintV, clamp(u_violetMix * 1.4 + 0.10 * vSmooth, 0.0, 0.42));
+
+            // Lensed thin photon ring (x*x avoids undefined pow(negative, 2.0) in GLSL ES 1.00 / D3D11)
+            float pArg = (bhDist - rs * 1.09) / (rs * 0.16);
+            float pRing = exp(-(pArg * pArg));
+            float oArg = (bhDist - rs * 1.45) / (rs * 0.72);
+            float outerHalo = exp(-(oArg * oArg));
+            color += accent * (pRing * 0.78 + outerHalo * 0.16) * u_bhStrength;
+
+            // Back half of tilted accretion disk (y < 0 in top-left coords) + lensed upper arch
+            float angRot = -0.22; // gentle ~12.5 deg screen roll
+            float ca = cos(angRot), sa = sin(angRot);
+            vec2 rPos = vec2(ca * bhVecPx.x - sa * bhVecPx.y, sa * bhVecPx.x + ca * bhVecPx.y);
+            vec2 dPos = vec2(rPos.x, rPos.y / max(u_bhTilt, 0.15));
+            float dr = length(dPos);
+            float theta = dr > 0.0001 ? atan(dPos.y, dPos.x) : 0.0;
+
+            float diskBand = smoothstep(rs * 1.12, rs * 1.55, dr) * (1.0 - smoothstep(rs * 2.05, rs * 3.85, dr));
+            float backSide = smoothstep(0.18, -0.32, rPos.y / max(rs, 0.001));
+            float swirl = 0.74 + 0.26 * sin(theta * 2.0 + u_bhTime * 2.8 + (dr / rs) * 6.5);
+            // Doppler beaming: approaching (left) side brighter, receding (right) side dimmer
+            float doppler = 0.56 + 0.60 * clamp(-cos(theta), -1.0, 1.0);
+            vec3 diskCol = mix(vec3(0.68, 0.75, 0.88), vec3(0.86, 0.90, 1.0), clamp(doppler * 0.75, 0.0, 1.0));
+            diskCol = mix(diskCol, tintV, clamp(u_violetMix * 0.9 + 0.08 * vSmooth, 0.0, 0.34));
+            color += diskCol * diskBand * backSide * swirl * doppler * u_bhStrength * 0.58;
+
+            // Faint upper gravitational-lensed warp of the far disk over the top pole
+            float lensedArch = smoothstep(rs * 1.06, rs * 1.24, bhDist) * (1.0 - smoothstep(rs * 1.32, rs * 2.05, bhDist));
+            float topSide = smoothstep(0.05, -0.65, rPos.y / max(bhDist, 0.001));
+            color += diskCol * lensedArch * topSide * (0.68 + 0.32 * doppler) * u_bhStrength * 0.24;
+
+            // Pure black event horizon cutout
+            color *= (1.0 - bhMask * min(1.0, u_bhStrength * 1.35));
+          }
+
+          // Smooth roll-off so background NEVER washes out silver-white constellation threads
+          color = color / (1.0 + color * 1.15);
+          gl_FragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
+        }
+      `;
+
+      function compileShader(type, src) {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+          console.warn('Shader error:', gl.getShaderInfoLog(s));
+          return null;
+        }
+        return s;
+      }
+
+      function enableFallbackBg(reason) {
+        useFallbackBg = true;
+        bgCanvas.style.display = 'none';
+        bgFallback.style.display = 'block';
+        applyFallbackBgSrc();
+        if (reason) console.warn('Using CSS fallback background:', reason);
+      }
+
+      function applyFallbackBgSrc() {
+        const f = BG_FILES[cfg.bgStyle] || BG_FILES[0];
+        if (bgFbDark.getAttribute('src') !== f) bgFbDark.src = f;
+        if (bgFbLit.getAttribute('src') !== f) bgFbLit.src = f;
+        const isCanyon = cfg.bgStyle === 1;
+        bgFbDark.style.filter = `brightness(${((isCanyon ? 0.16 : 0.42) * cfg.ambientBrightness * 1.6).toFixed(2)}) contrast(1.25)`;
+        bgFbLit.style.filter = `brightness(${((isCanyon ? 0.38 : 1.05) * (0.65 + cfg.lightIntensity * 0.35)).toFixed(2)}) contrast(1.18)`;
+      }
+
+      // On-demand single texture loader: releases old GPU texture immediately on switch
+      function loadBgTextureOnDemand(idx) {
+        if (!gl || useFallbackBg || (gl.isContextLost && gl.isContextLost())) return;
+        if (idx === activeTexIdx || idx === loadingTexIdx) return;
+
+        if (loadingImg) {
+          loadingImg.onload = null;
+          loadingImg.onerror = null;
+          loadingImg = null;
+        }
+        loadingTexIdx = idx;
+        const img = new Image();
+        loadingImg = img;
+        img.onload = () => {
+          if (loadingTexIdx !== idx) return;
+          if (!gl || useFallbackBg || (gl.isContextLost && gl.isContextLost())) {
+            loadingImg = null;
+            loadingTexIdx = -1;
+            return;
+          }
+          try {
+            const newTex = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, newTex);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+
+            if (activeTex) gl.deleteTexture(activeTex);
+            activeTex = newTex;
+            activeTexIdx = idx;
+            activeTexSize = [img.naturalWidth || 1920, img.naturalHeight || 1200];
+          } catch (err) {
+            enableFallbackBg('texImage2D blocked: ' + err.message);
+          } finally {
+            img.onload = null;
+            img.onerror = null;
+            if (loadingImg === img) loadingImg = null;
+            loadingTexIdx = -1;
+          }
+        };
+        img.onerror = () => {
+          if (loadingTexIdx === idx) loadingTexIdx = -1;
+          if (idx === cfg.bgStyle && activeTexIdx < 0) {
+            enableFallbackBg('Failed to load ' + BG_FILES[idx]);
+          }
+        };
+        img.src = BG_FILES[idx];
+      }
+
+      let glListenersBound = false;
+      function initWebGL() {
+        try {
+          const opts = {
+            alpha: false,
+            antialias: false,
+            powerPreference: 'default'
+          };
+          gl = bgCanvas.getContext('webgl', opts) || bgCanvas.getContext('experimental-webgl', opts);
+          if (!gl) { enableFallbackBg('WebGL unavailable'); return; }
+
+          if (!glListenersBound) {
+            glListenersBound = true;
+            bgCanvas.addEventListener('webglcontextlost', (e) => {
+              e.preventDefault();
+              enableFallbackBg('WebGL context lost');
+            });
+            bgCanvas.addEventListener('webglcontextrestored', () => {
+              useFallbackBg = false;
+              bgFallback.style.display = 'none';
+              bgCanvas.style.display = 'block';
+              activeTex = null;
+              activeTexIdx = -1;
+              initWebGL();
+            });
+          }
+
+          const vs = compileShader(gl.VERTEX_SHADER, VS_SRC);
+          const fs = compileShader(gl.FRAGMENT_SHADER, FS_SRC);
+          if (!vs || !fs) { enableFallbackBg('Shader compile failed'); return; }
+
+          glProg = gl.createProgram();
+          gl.attachShader(glProg, vs);
+          gl.attachShader(glProg, fs);
+          gl.linkProgram(glProg);
+          if (!gl.getProgramParameter(glProg, gl.LINK_STATUS)) {
+            enableFallbackBg('Program link failed');
+            return;
+          }
+          gl.useProgram(glProg);
+          gl.viewport(0, 0, bgCanvas.width, bgCanvas.height);
+
+          const buf = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+          const aPos = gl.getAttribLocation(glProg, 'a_pos');
+          gl.enableVertexAttribArray(aPos);
+          gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+          const names = [
+            'u_tex','u_res','u_texSize','u_mouse','u_lightPres','u_lightInt',
+            'u_lightRad','u_ambient','u_audioBass','u_mode','u_eco','u_violetMix',
+            'u_bhPos','u_bhRadius','u_bhStrength','u_bhTilt','u_bhTime',
+            'u_rip0','u_rip1'
+          ];
+          for (const n of names) U[n] = gl.getUniformLocation(glProg, n);
+
+          loadBgTextureOnDemand(cfg.bgStyle);
+        } catch (err) {
+          enableFallbackBg(err.message);
+        }
+      }
+
+      window.addEventListener('resize', resize);
+      resize();
+      initWebGL();
+
+      // ================================================================
+      // LIVELY LISTENERS
+      // ================================================================
+      window.livelyPropertyListener = function (name, val) {
+        if (name === 'powerMode') {
+          cfg.powerMode = Number(val) || 0;
+          updatePowerMode();
+        } else if (name === 'bgStyle') {
+          cfg.bgStyle = Math.max(0, Math.min(2, Number(val) || 0));
+          if (useFallbackBg) applyFallbackBgSrc();
+          else loadBgTextureOnDemand(cfg.bgStyle);
+        } else if (name === 'lightIntensity') {
+          cfg.lightIntensity = Math.max(0, Math.min(1.8, Number(val) / 100));
+          if (useFallbackBg) applyFallbackBgSrc();
+        } else if (name === 'lightRadius') {
+          cfg.lightRadius = Math.max(0.5, Math.min(1.6, Number(val) / 100));
+        } else if (name === 'ambientBrightness') {
+          cfg.ambientBrightness = Math.max(0.15, Math.min(1.2, Number(val) / 100));
+          if (useFallbackBg) applyFallbackBgSrc();
+        } else if (name === 'starBrightness') {
+          cfg.starBrightness = Math.max(0.3, Math.min(1.8, Number(val) / 100));
+        } else if (name === 'starColorMix') {
+          cfg.starColorMix = Math.max(0, Math.min(1.0, Number(val) / 100));
+        } else if (name === 'vortexStrength') {
+          cfg.vortexStrength = Math.max(0, Math.min(1.5, Number(val) / 100));
+        } else if (name === 'audioSensitivity') {
+          cfg.audioSensitivity = Math.max(0, Math.min(1.5, Number(val) / 100));
+        } else if (name === 'parallaxStrength') {
+          cfg.parallaxStrength = Math.max(0, Math.min(1.5, Number(val) / 100));
+        }
+      };
+
+      window.livelyWallpaperPlaybackChanged = function (data) {
+        try {
+          const obj = typeof data === 'string' ? JSON.parse(data) : data;
+          const paused = !!(obj && obj.IsPaused);
+          if (paused !== isLivelyPaused) {
+            isLivelyPaused = paused;
+            syncLoopState();
+          }
+        } catch (_) {}
+      };
+
+      document.addEventListener('visibilitychange', () => {
+        isPageHidden = document.hidden;
+        if (isPageHidden && !hasDemoCursor) releaseHold(true);
+        syncLoopState();
+      });
+
+      // ================================================================
+      // AUDIO REACTIVE LISTENER (--audio -> 128-element FFT array)
+      // ================================================================
+      let rawBass = 0, rawMid = 0;
+      let audioBass = 0, audioMid = 0;
+      let lastAudioMs = -10000;
+
+      window.livelyAudioListener = function (audioArray) {
+        if (isEco || !audioArray || audioArray.length < 32 || cfg.audioSensitivity <= 0.01) return;
+        let bSum = 0, mSum = 0;
+        for (let i = 0; i < 14; i++) bSum += audioArray[i] || 0;
+        for (let i = 14; i < 46; i++) mSum += audioArray[i] || 0;
+        const b = Math.min(1.0, (bSum / 14) * 2.2);
+        const m = Math.min(1.0, (mSum / 32) * 2.6);
+        rawBass = b > 0.006 ? b : 0;
+        rawMid = m > 0.006 ? m : 0;
+        if (rawBass > 0 || rawMid > 0) lastAudioMs = performance.now();
+      };
+
+      // ================================================================
+      // PRE-BAKED OFFSCREEN SPRITE CACHE (re-baked automatically on contextrestored!)
+      // ================================================================
+      function createSprite(size, drawFn) {
+        const c = document.createElement('canvas');
+        c.width = size;
+        c.height = size;
+        const g = c.getContext('2d');
+        drawFn(g, size / 2, size);
+        return c;
+      }
+
+      let spStarBright, spStarIce, spHeroGlint;
+      let spStarLavender, spStarOrchid, spStarPeriwinkle, spHeroLavender;
+      let spCursorHalo, spEventHorizon, spDiskFrontSilver, spDiskFrontViolet;
+
+      function bakeDiskFrontSprite(isViolet) {
+        return createSprite(256, (g, c) => {
+          // Matches WebGL black hole radius = 1/2.6 of half-size (c / 2.6 ≈ 49.23px)
+          const rBase = c / 2.6;
+          g.save();
+          g.translate(c, c);
+          g.rotate(-0.22);
+          g.scale(1, 0.34);
+
+          const innerR = rBase * 1.48;
+          const outerR = rBase * 2.15;
+          const diskGrad = g.createLinearGradient(-outerR, 0, outerR, 0);
+          diskGrad.addColorStop(0.0, 'rgba(226, 236, 252, 0.32)');
+          diskGrad.addColorStop(0.45, isViolet ? 'rgba(176, 160, 244, 0.16)' : 'rgba(178, 206, 232, 0.16)');
+          diskGrad.addColorStop(1.0, 'rgba(120, 140, 168, 0.05)');
+
+          g.strokeStyle = diskGrad;
+          g.lineCap = 'round';
+          g.lineWidth = rBase * 0.42;
+          g.beginPath();
+          g.arc(0, 0, innerR, 0.14, Math.PI - 0.14);
+          g.stroke();
+
+          g.lineWidth = rBase * 0.16;
+          g.strokeStyle = 'rgba(242, 247, 255, 0.19)';
+          g.beginPath();
+          g.arc(0, 0, outerR * 0.84, 0.28, Math.PI - 0.28);
+          g.stroke();
+          g.restore();
+        });
+      }
+
+      function bakeAllSprites() {
+        spStarBright = createSprite(32, (g, c) => {
+          const gr = g.createRadialGradient(c, c, 0.6, c, c, c);
+          gr.addColorStop(0.0, 'rgba(250, 252, 255, 1.0)');
+          gr.addColorStop(0.24, 'rgba(232, 240, 248, 0.88)');
+          gr.addColorStop(0.52, 'rgba(176, 204, 224, 0.30)');
+          gr.addColorStop(1.0, 'rgba(167, 196, 216, 0.0)');
+          g.fillStyle = gr;
+          g.fillRect(0, 0, c * 2, c * 2);
+        });
+
+        spStarIce = createSprite(32, (g, c) => {
+          const gr = g.createRadialGradient(c, c, 0.6, c, c, c);
+          gr.addColorStop(0.0, 'rgba(242, 248, 255, 1.0)');
+          gr.addColorStop(0.26, 'rgba(186, 214, 236, 0.84)');
+          gr.addColorStop(0.54, 'rgba(150, 182, 206, 0.28)');
+          gr.addColorStop(1.0, 'rgba(143, 168, 184, 0.0)');
+          g.fillStyle = gr;
+          g.fillRect(0, 0, c * 2, c * 2);
+        });
+
+        spHeroGlint = createSprite(64, (g, c) => {
+          const gr = g.createRadialGradient(c, c, 0.8, c, c, c * 0.62);
+          gr.addColorStop(0.0, 'rgba(252, 254, 255, 1.0)');
+          gr.addColorStop(0.20, 'rgba(218, 228, 238, 0.62)');
+          gr.addColorStop(0.52, 'rgba(176, 204, 224, 0.18)');
+          gr.addColorStop(1.0, 'rgba(167, 196, 216, 0.0)');
+          g.fillStyle = gr;
+          g.fillRect(0, 0, c * 2, c * 2);
+
+          const arm = c * 0.92;
+          const lgH = g.createLinearGradient(c - arm, c, c + arm, c);
+          lgH.addColorStop(0, 'rgba(167, 196, 216, 0)');
+          lgH.addColorStop(0.44, 'rgba(214, 226, 238, 0.62)');
+          lgH.addColorStop(0.5, 'rgba(252, 254, 255, 1.0)');
+          lgH.addColorStop(0.56, 'rgba(214, 226, 238, 0.62)');
+          lgH.addColorStop(1, 'rgba(167, 196, 216, 0)');
+          g.strokeStyle = lgH;
+          g.lineWidth = 1.5;
+          g.beginPath();
+          g.moveTo(c - arm, c);
+          g.lineTo(c + arm, c);
+          g.stroke();
+
+          const lgV = g.createLinearGradient(c, c - arm, c, c + arm);
+          lgV.addColorStop(0, 'rgba(167, 196, 216, 0)');
+          lgV.addColorStop(0.44, 'rgba(214, 226, 238, 0.62)');
+          lgV.addColorStop(0.5, 'rgba(252, 254, 255, 1.0)');
+          lgV.addColorStop(0.56, 'rgba(214, 226, 238, 0.62)');
+          lgV.addColorStop(1, 'rgba(167, 196, 216, 0)');
+          g.strokeStyle = lgV;
+          g.beginPath();
+          g.moveTo(c, c - arm);
+          g.lineTo(c, c + arm);
+          g.stroke();
+        });
+
+        spStarLavender = createSprite(34, (g, c) => {
+          const gr = g.createRadialGradient(c, c, 0.6, c, c, c);
+          gr.addColorStop(0.0, 'rgba(239, 233, 255, 1.0)');
+          gr.addColorStop(0.27, 'rgba(183, 171, 246, 0.92)');
+          gr.addColorStop(0.56, 'rgba(136, 124, 227, 0.49)');
+          gr.addColorStop(1.0, 'rgba(106, 95, 208, 0.0)');
+          g.fillStyle = gr;
+          g.fillRect(0, 0, c * 2, c * 2);
+        });
+
+        spStarOrchid = createSprite(34, (g, c) => {
+          const gr = g.createRadialGradient(c, c, 0.6, c, c, c);
+          gr.addColorStop(0.0, 'rgba(249, 230, 255, 1.0)');
+          gr.addColorStop(0.27, 'rgba(210, 157, 246, 0.91)');
+          gr.addColorStop(0.56, 'rgba(151, 91, 209, 0.47)');
+          gr.addColorStop(1.0, 'rgba(135, 81, 191, 0.0)');
+          g.fillStyle = gr;
+          g.fillRect(0, 0, c * 2, c * 2);
+        });
+
+        spStarPeriwinkle = createSprite(34, (g, c) => {
+          const gr = g.createRadialGradient(c, c, 0.6, c, c, c);
+          gr.addColorStop(0.0, 'rgba(227, 236, 255, 1.0)');
+          gr.addColorStop(0.27, 'rgba(152, 177, 249, 0.91)');
+          gr.addColorStop(0.56, 'rgba(108, 123, 227, 0.46)');
+          gr.addColorStop(1.0, 'rgba(97, 102, 209, 0.0)');
+          g.fillStyle = gr;
+          g.fillRect(0, 0, c * 2, c * 2);
+        });
+
+        spHeroLavender = createSprite(68, (g, c) => {
+          const gr = g.createRadialGradient(c, c, 0.8, c, c, c * 0.68);
+          gr.addColorStop(0.0, 'rgba(248, 243, 255, 1.0)');
+          gr.addColorStop(0.21, 'rgba(192, 177, 250, 0.76)');
+          gr.addColorStop(0.52, 'rgba(137, 124, 226, 0.34)');
+          gr.addColorStop(1.0, 'rgba(105, 94, 206, 0.0)');
+          g.fillStyle = gr;
+          g.fillRect(0, 0, c * 2, c * 2);
+
+          const arm = c * 0.93;
+          const lgH = g.createLinearGradient(c - arm, c, c + arm, c);
+          lgH.addColorStop(0, 'rgba(137, 124, 226, 0)');
+          lgH.addColorStop(0.43, 'rgba(182, 167, 246, 0.75)');
+          lgH.addColorStop(0.5, 'rgba(249, 245, 255, 1.0)');
+          lgH.addColorStop(0.57, 'rgba(182, 167, 246, 0.75)');
+          lgH.addColorStop(1, 'rgba(137, 124, 226, 0)');
+          g.strokeStyle = lgH;
+          g.lineWidth = 1.7;
+          g.beginPath();
+          g.moveTo(c - arm, c);
+          g.lineTo(c + arm, c);
+          g.stroke();
+
+          const lgV = g.createLinearGradient(c, c - arm, c, c + arm);
+          lgV.addColorStop(0, 'rgba(137, 124, 226, 0)');
+          lgV.addColorStop(0.43, 'rgba(182, 167, 246, 0.75)');
+          lgV.addColorStop(0.5, 'rgba(249, 245, 255, 1.0)');
+          lgV.addColorStop(0.57, 'rgba(182, 167, 246, 0.75)');
+          lgV.addColorStop(1, 'rgba(137, 124, 226, 0)');
+          g.strokeStyle = lgV;
+          g.beginPath();
+          g.moveTo(c, c - arm);
+          g.lineTo(c, c + arm);
+          g.stroke();
+        });
+
+        spCursorHalo = createSprite(128, (g, c) => {
+          const gr = g.createRadialGradient(c, c, 2, c, c, c);
+          gr.addColorStop(0.0, 'rgba(220, 230, 240, 0.14)');
+          gr.addColorStop(0.35, 'rgba(167, 196, 216, 0.06)');
+          gr.addColorStop(0.72, 'rgba(143, 168, 184, 0.02)');
+          gr.addColorStop(1.0, 'rgba(5, 5, 7, 0.0)');
+          g.fillStyle = gr;
+          g.fillRect(0, 0, c * 2, c * 2);
+        });
+
+        spEventHorizon = createSprite(128, (g, c) => {
+          const outer = g.createRadialGradient(c, c, c * 0.42, c, c, c * 0.96);
+          outer.addColorStop(0.0, 'rgba(2, 3, 5, 1.0)');
+          outer.addColorStop(0.18, 'rgba(232, 239, 250, 0.55)');
+          outer.addColorStop(0.34, 'rgba(176, 198, 226, 0.18)');
+          outer.addColorStop(0.70, 'rgba(143, 168, 184, 0.03)');
+          outer.addColorStop(1.0, 'rgba(5, 5, 7, 0.0)');
+          g.fillStyle = outer;
+          g.fillRect(0, 0, c * 2, c * 2);
+
+          const core = g.createRadialGradient(c, c, 0, c, c, c * 0.52);
+          core.addColorStop(0.0, 'rgba(2, 2, 4, 1.0)');
+          core.addColorStop(0.84, 'rgba(3, 3, 6, 0.99)');
+          core.addColorStop(1.0, 'rgba(4, 5, 8, 0.0)');
+          g.fillStyle = core;
+          g.beginPath();
+          g.arc(c, c, c * 0.52, 0, Math.PI * 2);
+          g.fill();
+        });
+
+        spDiskFrontSilver = bakeDiskFrontSprite(false);
+        spDiskFrontViolet = bakeDiskFrontSprite(true);
+      }
+
+      function pickVioletSprite() {
+        const r = Math.random();
+        if (r < 0.54) return spStarLavender;
+        if (r < 0.80) return spStarOrchid;
+        return spStarPeriwinkle;
+      }
+
+      bakeAllSprites();
+
+      function refreshParticleSprites() {
+        for (let i = 0; i < stars.length; i++) {
+          const s = stars[i];
+          s.sprite = s.isHero ? spHeroGlint : (s.isIce ? spStarIce : spStarBright);
+          s.colorSprite = s.isHero ? spHeroLavender : pickVioletSprite();
+        }
+        for (let i = 0; i < nodes.length; i++) {
+          const n = nodes[i];
+          n.sprite = n.isIce ? spStarIce : spStarBright;
+          n.colorSprite = pickVioletSprite();
+        }
+        for (let i = 0; i < wakePool.length; i++) {
+          const p = wakePool[i];
+          p.sprite = p.isViolet ? pickVioletSprite() : (p.isIce ? spStarIce : spStarBright);
+        }
+      }
+
+      canvas.addEventListener('contextlost', (e) => {
+        e.preventDefault();
+      });
+      canvas.addEventListener('contextrestored', () => {
+        resize();
+        bakeAllSprites();
+        refreshParticleSprites();
+      });
+
+      // ================================================================
+      // POINTER STATE & INTERACTION
+      // ================================================================
+      let targetPx = 0, targetPy = 0, parX = 0, parY = 0;
+      let ptrX = -9999, ptrY = -9999;
+      let smoothPtrX = -9999, smoothPtrY = -9999;
+      let prevPtrX = -9999, prevPtrY = -9999;
+      let ptrSpeed = 0;
+      let ptrPresence = 0;
+      let bgLightPresence = 0;
+      let lastMoveMs = -10000;
+
+      const hasDemoCursor = (qDemoX !== null && qDemoY !== null);
+      if (hasDemoCursor) {
+        ptrX = Number(qDemoX) * W;
+        ptrY = Number(qDemoY) * H;
+        smoothPtrX = ptrX;
+        smoothPtrY = ptrY;
+        bh.x = ptrX;
+        bh.y = ptrY;
+        ptrPresence = 1.0;
+        bgLightPresence = 1.0;
+        lastMoveMs = performance.now() + 99999999;
+        targetPx = (Number(qDemoX) - 0.5) * 18;
+        targetPy = (Number(qDemoY) - 0.5) * 12;
+      }
+
+      if (qHold === '1' && !isEco) {
+        bh.state = 'holding';
+        bh.holdStartMs = performance.now() - 1400;
+        bh.charge = 0.92;
+        bh.strength = 0.92;
+        bh.radius = 20 + bh.charge * 18;
+      }
+
+      // Stardust wake sparks (plugged-in only, dt-scaled velocities in px/s)
+      const MAX_WAKE = 96;
+      const wakePool = [];
+      let wakeAccumulator = 0;
+
+      function spawnWakeSpark(x, y, vxPxPerSec, vyPxPerSec, speed, isBurst) {
+        if (isEco) return;
+        if (wakePool.length >= MAX_WAKE) wakePool.shift();
+        const spread = isBurst ? 72 : (48 + Math.min(speed * 1.4, 95));
+        const angle = Math.random() * Math.PI * 2;
+        const jitter = Math.random() * spread;
+        const isViolet = Math.random() < cfg.starColorMix;
+        const isIce = !isViolet && Math.random() <= 0.35;
+        wakePool.push({
+          x: x + (Math.random() - 0.5) * 6,
+          y: y + (Math.random() - 0.5) * 6,
+          vx: vxPxPerSec * (isBurst ? 0.35 : 0.22) + Math.cos(angle) * jitter,
+          vy: vyPxPerSec * (isBurst ? 0.35 : 0.22) + Math.sin(angle) * jitter - 6,
+          size: (isBurst ? 6.8 : 5.4) + Math.random() * 5.2,
+          life: 0,
+          maxLife: 0.58 + Math.random() * 0.62,
+          isViolet,
+          isIce,
+          sprite: isViolet ? pickVioletSprite() : (isIce ? spStarIce : spStarBright),
+          phase: Math.random() * Math.PI * 2
+        });
+      }
+
+      const ripples = [];
+      function emitRipple(x, y, strength, sparkRingRadius) {
+        if (ripples.length >= 5) ripples.shift();
+        ripples.push({
+          x, y,
+          radius: 6,
+          maxRadius: Math.min(W, H) * (0.26 + strength * 0.16),
+          speed: 330 + strength * 110,
+          life: 0,
+          maxLife: 0.85 + strength * 0.25,
+          strength
+        });
+        if (!isEco) {
+          const ringR = sparkRingRadius || 0;
+          const count = Math.round(8 + strength * 10);
+          for (let k = 0; k < count; k++) {
+            const ang = (k / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.3;
+            const spd = (95 + Math.random() * 140) * (0.75 + strength * 0.5);
+            spawnWakeSpark(x + Math.cos(ang) * ringR, y + Math.sin(ang) * ringR, Math.cos(ang) * spd, Math.sin(ang) * spd, 18, true);
+          }
+        }
+      }
+
+      function enterHold() {
+        if (isEco || cfg.vortexStrength <= 0.05) return;
+        bh.state = 'holding';
+        bh.holdStartMs = performance.now();
+        bh.x = smoothPtrX > -5000 ? smoothPtrX : bh.downX;
+        bh.y = smoothPtrY > -5000 ? smoothPtrY : bh.downY;
+        releaseAlpha = 0;
+      }
+
+      function releaseHold(silent, clientX, clientY) {
+        clearHoldTimer();
+        const rx = (clientX !== undefined && clientX > -5000) ? clientX : (bh.x > -5000 ? bh.x : smoothPtrX);
+        const ry = (clientY !== undefined && clientY > -5000) ? clientY : (bh.y > -5000 ? bh.y : smoothPtrY);
+
+        if (bh.state === 'pending') {
+          bh.state = 'idle';
+          if (!silent) emitRipple(rx, ry, 0.58);
+          return;
+        }
+        if (bh.state !== 'holding') return;
+
+        const relCharge = bh.charge;
+        bh.state = 'releasing';
+        releaseAlpha = Math.max(releaseAlpha, Math.min(1.0, 0.52 + relCharge * 0.48));
+
+        if (!silent && !isEco) {
+          // Spawn burst sparks outside the event horizon so they never cover the black core
+          emitRipple(rx, ry, 0.48 + relCharge * 0.45, Math.max(24, bh.radius * 1.55));
+        }
+
+        // Preserve SAME angular momentum direction (NO reverse kick!)
+        // In screen coords (+Y down), inward (nx, ny) = (bh - p)/r has CCW tangent (-ny, +nx).
+        // Give only a gentle tangential continuation + very soft radial breath (no 0.7s void hole!)
+        if (!isEco && cfg.vortexStrength > 0.05 && relCharge > 0.05) {
+          const releaseR = 460;
+          const releaseR2 = releaseR * releaseR;
+          const radialBreath = (28 + relCharge * 52) * cfg.vortexStrength;
+          const tangKeep = (18 + relCharge * 38) * cfg.vortexStrength;
+
+          const applyRelease = (arr, mult) => {
+            for (let i = 0; i < arr.length; i++) {
+              const p = arr[i];
+              if (p.swallowState) continue;
+              const px = p.rx !== undefined ? p.rx : p.x;
+              const py = p.ry !== undefined ? p.ry : p.y;
+              const toBhX = rx - px;
+              const toBhY = ry - py;
+              const d2 = toBhX * toBhX + toBhY * toBhY;
+              if (d2 < releaseR2 && d2 > 25) {
+                const d = Math.sqrt(d2);
+                const nx = toBhX / d;
+                const ny = toBhY / d;
+                // Same CCW tangent as during hold: (-ny, nx)
+                const tx = -ny;
+                const ty = nx;
+                const w = (1.0 - d / releaseR) * mult;
+                p.ovx += (-nx * radialBreath + tx * tangKeep) * w;
+                p.ovy += (-ny * radialBreath + ty * tangKeep) * w;
+                p.boost = Math.max(p.boost, 0.55 * w);
+              }
+            }
+          };
+          applyRelease(stars, 1.0);
+          applyRelease(nodes, 0.85);
+        }
+      }
+
+      let lastMoveEvMs = performance.now();
+      function onPointerMove(e) {
+        const nowMs = performance.now();
+        const nx = e.clientX;
+        const ny = e.clientY;
+        const elapSec = Math.max(0.008, Math.min(0.08, (nowMs - lastMoveEvMs) * 0.001));
+        lastMoveEvMs = nowMs;
+
+        targetPx = (nx / W - 0.5) * 18;
+        targetPy = (ny / H - 0.5) * 12;
+
+        if (prevPtrX > -5000) {
+          const dx = nx - prevPtrX;
+          const dy = ny - prevPtrY;
+          const dist = Math.hypot(dx, dy);
+          ptrSpeed = Math.min(dist, 60);
+
+          if (!isEco && bh.state !== 'holding' && dist > 2.0) {
+            wakeAccumulator += dist * 0.16;
+            const count = Math.min(Math.floor(wakeAccumulator), 3);
+            wakeAccumulator -= count;
+            const vxSec = dx / elapSec;
+            const vySec = dy / elapSec;
+            for (let i = 0; i < count; i++) {
+              const t = (i + 1) / (count + 1);
+              spawnWakeSpark(prevPtrX + dx * t, prevPtrY + dy * t, vxSec, vySec, ptrSpeed, false);
+            }
+          }
+        } else {
+          smoothPtrX = nx;
+          smoothPtrY = ny;
+          bh.x = nx;
+          bh.y = ny;
+        }
+        ptrX = nx;
+        ptrY = ny;
+        prevPtrX = nx;
+        prevPtrY = ny;
+        lastMoveMs = nowMs;
+      }
+
+      function onPointerDown(e) {
+        if (e.button !== undefined && e.button !== 0) return;
+        onPointerMove(e);
+        if (isEco) return; // Unplugged basic mode: no click ripples or black hole
+        if (cfg.vortexStrength <= 0.05) {
+          emitRipple(e.clientX, e.clientY, 0.42);
+          return;
+        }
+        clearHoldTimer();
+        bh.state = 'pending';
+        bh.downX = e.clientX;
+        bh.downY = e.clientY;
+        bh.timerId = setTimeout(() => {
+          bh.timerId = 0;
+          if (bh.state === 'pending') enterHold();
+        }, HOLD_DELAY_MS);
+      }
+
+      function onPointerUp(e) {
+        releaseHold(false, e ? e.clientX : undefined, e ? e.clientY : undefined);
+      }
+
+      function onPointerCancel() {
+        releaseHold(true);
+      }
+
+      window.addEventListener('pointermove', onPointerMove, { passive: true });
+      window.addEventListener('pointerdown', onPointerDown, { passive: true });
+      window.addEventListener('pointerup', onPointerUp, { passive: true });
+      window.addEventListener('pointercancel', onPointerCancel, { passive: true });
+      window.addEventListener('blur', () => {
+        if (!hasDemoCursor) releaseHold(true);
+      });
+      window.addEventListener('mouseleave', () => {
+        if (hasDemoCursor) return;
+        releaseHold(true);
+        lastMoveMs = -10000;
+        prevPtrX = -9999;
+        prevPtrY = -9999;
+      });
+
+      // ================================================================
+      // 1. 3-LAYER 3D PARALLAX STARFIELD (280 crisp stars + swallow/respawn)
+      // ================================================================
+      const STAR_COUNT = 280;
+      const LAYER_DEPTH = [0.35, 1.0, 2.2];
+      const clusters = [
+        { cx: 0.62, cy: 0.24, sx: 0.22, sy: 0.16 },
+        { cx: 0.80, cy: 0.54, sx: 0.18, sy: 0.22 },
+        { cx: 0.52, cy: 0.72, sx: 0.20, sy: 0.18 }
+      ];
+
+      function randn() {
+        return (Math.random() + Math.random() + Math.random() - 1.5) * 0.9;
+      }
+
+      for (let i = 0; i < STAR_COUNT; i++) {
+        let nx, ny;
+        if (i < 135) {
+          const c = clusters[i % clusters.length];
+          nx = Math.max(0.16, Math.min(0.995, c.cx + randn() * c.sx));
+          ny = Math.max(0.01, Math.min(0.99, c.cy + randn() * c.sy));
+        } else {
+          nx = Math.pow(Math.random(), 0.78);
+          ny = Math.random();
+        }
+
+        const layerRoll = Math.random();
+        const layer = layerRoll < 0.46 ? 0 : (layerRoll < 0.84 ? 1 : 2);
+        const isHero = (layer === 2 && Math.random() > 0.52 && nx > 0.22);
+        const isMedium = !isHero && layer >= 1;
+
+        const drawSize = isHero
+          ? (15.5 + Math.random() * 6.5)
+          : (layer === 2 ? (7.8 + Math.random() * 3.0) : (layer === 1 ? (5.8 + Math.random() * 2.6) : (3.9 + Math.random() * 1.9)));
+
+        const isIce = Math.random() <= 0.42;
+        // Base velocities calibrated to px/sec (matches classic 60fps feel consistently across 30/60/144Hz!)
+        stars.push({
+          x: nx * W, y: ny * H,
+          rx: nx * W, ry: ny * H,
+          ox: 0, oy: 0, ovx: 0, ovy: 0,
+          boost: 0,
+          swallowState: 0, // 0 = normal, 1 = fading into event horizon, 2 = fading back in outside
+          swallowAlpha: 1,
+          layer, depth: LAYER_DEPTH[layer],
+          drawSize,
+          isIce,
+          sprite: isHero ? spHeroGlint : (isIce ? spStarIce : spStarBright),
+          colorSprite: isHero ? spHeroLavender : pickVioletSprite(),
+          colorRank: Math.random(),
+          baseAlpha: isHero ? (0.88 + Math.random() * 0.12) : (isMedium ? (0.65 + Math.random() * 0.28) : (0.40 + Math.random() * 0.34)),
+          twinkleSpeed: 1.1 + Math.random() * 2.8,
+          twinkleAmp: isHero ? 0.42 : (0.34 + Math.random() * 0.38),
+          phase: Math.random() * Math.PI * 2,
+          isHero, isMedium,
+          vx: (Math.random() - 0.5) * (2.7 + layer * 1.92),
+          vy: -(1.8 + layer * 1.92 + Math.random() * 2.28)
+        });
+      }
+
+      // ================================================================
+      // 2. HOLOGRAPHIC CONSTELLATION NODES (44 nodes, px/sec velocities)
+      // ================================================================
+      const NODE_COUNT = 44;
+      for (let i = 0; i < NODE_COUNT; i++) {
+        const rx = 0.26 + Math.pow(Math.random(), 0.72) * 0.74;
+        const ry = Math.random();
+        const speed = 10.8 + Math.random() * 20.4;
+        const angle = Math.random() * Math.PI * 2;
+        nodes.push({
+          x: rx * W, y: ry * H,
+          rx: rx * W, ry: ry * H,
+          ox: 0, oy: 0, ovx: 0, ovy: 0,
+          boost: 0,
+          horizonFade: 1,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed,
+          drawSize: 6.6 + Math.random() * 3.0,
+          sprite: Math.random() > 0.45 ? spStarIce : spStarBright,
+          colorSprite: pickVioletSprite(),
+          colorRank: Math.random(),
+          phase: Math.random() * Math.PI * 2,
+          twinkle: 0.45 + Math.random() * 1.0,
+          depth: 1.0,
+          isIce: Math.random() > 0.45
+        });
+      }
+
+      // Pre-allocated opacity bucket arrays for batched constellation strokes (zero GC per frame)
+      const LINK_BUCKETS = 4;
+      const COLOR_FAMILIES = 3; // 0 = white, 1 = ice, 2 = violet
+      const linkBuckets = [];
+      for (let c = 0; c < COLOR_FAMILIES; c++) {
+        const arr = [];
+        for (let b = 0; b < LINK_BUCKETS; b++) arr.push([]);
+        linkBuckets.push(arr);
+      }
+      const nodeLinkCounts = new Uint8Array(NODE_COUNT);
+
+      // ================================================================
+      // 3. SHOOTING STAR METEORS (plugged-in only, dt-scaled px/sec)
+      // ================================================================
+      const meteors = [];
+      let nextMeteorAt = 2.4;
+      function spawnMeteor(sec) {
+        if (isEco) return;
+        const startX = W * (0.42 + Math.random() * 0.54);
+        const startY = H * (0.04 + Math.random() * 0.36);
+        const angle = Math.PI * (0.68 + Math.random() * 0.14);
+        meteors.push({
+          x: startX, y: startY,
+          dx: Math.cos(angle), dy: Math.sin(angle),
+          speed: 320 + Math.random() * 240,
+          length: 90 + Math.random() * 115,
+          life: 0, maxLife: 0.62 + Math.random() * 0.46
+        });
+        nextMeteorAt = sec + 4.8 + Math.random() * 6.2;
+      }
+
+      // ================================================================
+      // 4. PLUMMER SOFTENED BLACK HOLE + KEPLERIAN VORTEX PHYSICS
+      // Continuous C^infinity radial curve, sub-Keplerian swirl (no centrifuge!),
+      // semi-implicit Euler, event-horizon swallow & smooth respawn.
+      // ================================================================
+      function respawnStarAwayFromBh(s) {
+        const minDist2 = 260 * 260;
+        for (let tries = 0; tries < 10; tries++) {
+          const tx = (0.08 + Math.random() * 0.90) * W;
+          const ty = (0.04 + Math.random() * 0.92) * H;
+          const dx = tx - bh.x;
+          const dy = ty - bh.y;
+          if (dx * dx + dy * dy > minDist2) {
+            s.x = tx;
+            s.y = ty;
+            break;
+          }
+        }
+        s.ox = 0;
+        s.oy = 0;
+        s.ovx = 0;
+        s.ovy = 0;
+        s.boost = 0;
+        s.swallowState = 2; // smooth fade-in
+        s.swallowAlpha = 0;
+      }
+
+      function applyPhysics(item, baseX, baseY, gravR, pullStr, swirlStr, isNode, dt) {
+        const isBHActive = (bh.state === 'holding') && !isEco && cfg.vortexStrength > 0.05;
+        const rel = releaseAlpha;
+
+        // Smooth 3-phase home spring & velocity damping
+        const kSpring = isBHActive
+          ? 0.25
+          : (rel > 0.01 ? (0.45 + (1.0 - rel) * 2.8) : 3.2);
+        const dragRate = isBHActive
+          ? 1.15
+          : (rel > 0.01 ? (1.25 + (1.0 - rel) * 1.45) : 2.35);
+
+        let ax = -item.ox * kSpring;
+        let ay = -item.oy * kSpring;
+        let localBoost = 0;
+        if (isNode) item.horizonFade = 1;
+
+        if (isBHActive && bh.x > -5000) {
+          const curX = baseX + item.ox;
+          const curY = baseY + item.oy;
+          const dx = bh.x - curX; // points TOWARD black hole
+          const dy = bh.y - curY;
+          const r2 = dx * dx + dy * dy;
+          const r = Math.sqrt(r2) + 1e-4;
+          const vortexR = 500;
+
+          if (r < vortexR) {
+            const nx = dx / r;
+            const ny = dy / r;
+            const tx = -ny; // CCW tangent in screen coords
+            const ty = nx;
+            const norm = 1.0 - r / vortexR;
+            const vStr = (0.55 + bh.charge * 0.75) * cfg.vortexStrength;
+
+            // Star enters event horizon -> graceful swallow & outer-sky respawn
+            if (!isNode && r < bh.radius * 0.96 && item.swallowState === 0) {
+              item.swallowState = 1;
+            }
+
+            if (isNode) {
+              // Constellation nodes orbit cleanly around the visible accretion ring (~60-85px)
+              // and fade gracefully near the edge so lines never cut the black core
+              const safeR = bh.radius * 2.25;
+              item.horizonFade = Math.max(0, Math.min(1, (r - bh.radius * 1.25) / (bh.radius * 0.90)));
+              const eps = 54;
+              const gm = 3400000 * vStr;
+              const soft = Math.pow(r2 + eps * eps, 1.5);
+              let aRad = (gm * r / soft) * Math.pow(norm, 0.65);
+
+              // Smooth C^1 barrier keeping constellation nodes orbiting visibly outside the event horizon
+              if (r < safeR) {
+                const pushFrac = (safeR - r) / safeR;
+                aRad -= pushFrac * pushFrac * 4200;
+              }
+
+              // Slightly sub-Keplerian target swirl speed (smoothly spirals toward ring, never flings outward!)
+              const vtTarget = Math.min(175, (1520 / Math.sqrt(r + 56)) * (0.6 + 0.5 * bh.charge)) * cfg.vortexStrength;
+              const vtCur = item.ovx * tx + item.ovy * ty;
+              const aTang = (vtTarget - vtCur) * 3.8 * Math.pow(norm, 0.55);
+
+              ax += nx * aRad + tx * aTang;
+              ay += ny * aRad + ty * aTang;
+            } else {
+              // Stars: pure Plummer softened gravity + sub-Keplerian swirl so they spiral gracefully inward
+              const eps = 42;
+              const gm = 4600000 * vStr;
+              const soft = Math.pow(r2 + eps * eps, 1.5);
+              const aRad = (gm * r / soft) * Math.pow(norm, 0.45);
+
+              const vtTarget = Math.min(185, (1520 / Math.sqrt(r + 48)) * (0.58 + 0.52 * bh.charge)) * cfg.vortexStrength;
+              const vtCur = item.ovx * tx + item.ovy * ty;
+              const aTang = (vtTarget - vtCur) * 4.0 * Math.pow(norm, 0.55);
+
+              ax += nx * aRad + tx * aTang;
+              ay += ny * aRad + ty * aTang;
+            }
+            localBoost = Math.max(localBoost, norm * (0.45 + bh.charge * 0.45));
+          }
+        } else if (ptrPresence > 0.01 && smoothPtrX > -5000 && !isEco) {
+          // Gentle hover gravity (plugged-in only)
+          const curX = baseX + item.ox;
+          const curY = baseY + item.oy;
+          const dx = smoothPtrX - curX;
+          const dy = smoothPtrY - curY;
+          const d2 = dx * dx + dy * dy;
+          const hoverFade = 1.0 - Math.min(1.0, rel * 1.15);
+
+          if (hoverFade > 0.02 && d2 < gravR * gravR && d2 > 9) {
+            const dist = Math.sqrt(d2);
+            const norm = 1.0 - dist / gravR;
+            const ease = norm * norm * ptrPresence * hoverFade;
+            const nx = dx / dist;
+            const ny = dy / dist;
+            const attract = dist > 26 ? pullStr * ease : -pullStr * 0.25 * ease;
+            ax += nx * attract - ny * swirlStr * ease;
+            ay += ny * attract + nx * swirlStr * ease;
+            localBoost = Math.max(localBoost, norm * 0.48 * ptrPresence * hoverFade);
+          }
+        }
+
+        // Click ripples
+        if (!isEco) {
+          for (let rIdx = 0; rIdx < ripples.length; rIdx++) {
+            const rp = ripples[rIdx];
+            const curX = baseX + item.ox;
+            const curY = baseY + item.oy;
+            const dx = curX - rp.x;
+            const dy = curY - rp.y;
+            const d2 = dx * dx + dy * dy;
+            const maxB = rp.radius + 44;
+            if (d2 < maxB * maxB && d2 > 4) {
+              const dist = Math.sqrt(d2);
+              const band = Math.abs(dist - rp.radius);
+              if (band < 44) {
+                const wave = (1.0 - band / 44) * (1.0 - rp.life / rp.maxLife);
+                const push = 380 * rp.strength * wave;
+                ax += (dx / dist) * push;
+                ay += (dy / dist) * push;
+                localBoost = Math.max(localBoost, wave * 0.58);
+              }
+            }
+          }
+        }
+
+        // Semi-Implicit Euler integration with exponential damping
+        const damp = Math.exp(-dragRate * dt);
+        item.ovx = (item.ovx + ax * dt) * damp;
+        item.ovy = (item.ovy + ay * dt) * damp;
+
+        // Safety speed cap (prevents numeric blow-up)
+        const sp2 = item.ovx * item.ovx + item.ovy * item.ovy;
+        if (sp2 > 680 * 680) {
+          const k = 680 / Math.sqrt(sp2);
+          item.ovx *= k;
+          item.ovy *= k;
+        }
+
+        item.ox += item.ovx * dt;
+        item.oy += item.ovy * dt;
+
+        // Wide elastic envelope while holding (no 280px invisible rope cage!)
+        const maxDisp = isBHActive ? 580 : (isEco ? 24 : (46 + 520 * Math.min(1, Math.max(bh.strength, rel))));
+        const disp2 = item.ox * item.ox + item.oy * item.oy;
+        if (disp2 > maxDisp * maxDisp) {
+          const disp = Math.sqrt(disp2);
+          const eased = maxDisp + (disp - maxDisp) * Math.exp(-8.0 * dt);
+          const ratio = eased / disp;
+          item.ox *= ratio;
+          item.oy *= ratio;
+        }
+
+        item.boost = Math.max(localBoost, item.boost * Math.exp(-2.0 * dt));
+      }
+
+      // ================================================================
+      // FIXED TIMESTEP SIMULATION (30fps Eco / 60fps Perf, exact on 144Hz!)
+      // ================================================================
+      let simSec = 0;
+      let bgLightX = hasDemoCursor ? Number(qDemoX) : 0.68;
+      let bgLightY = hasDemoCursor ? Number(qDemoY) : 0.45;
+
+      function updateSim(dt, nowMs) {
+        simSec += dt;
+
+        // Parallax
+        const pMul = isEco ? 0.0 : cfg.parallaxStrength;
+        parX += (targetPx * pMul - parX) * Math.min(1, dt * 4.5);
+        parY += (targetPy * pMul - parY) * Math.min(1, dt * 4.5);
+
+        // Pointer presence (clamped monotonic delta avoids negative values if rAF ts lags performance.now())
+        const idleMs = Math.max(0, nowMs - lastMoveMs);
+        const isPointerActive = (bh.state === 'holding') || hasDemoCursor || idleMs < 3000;
+        const targetPresence = (!isEco && isPointerActive) ? 1.0 : 0.0;
+        ptrPresence += (targetPresence - ptrPresence) * Math.min(1, dt * (isPointerActive ? 7.0 : 1.8));
+
+        const targetBgLight = (!isEco && (bh.state === 'holding' || hasDemoCursor || idleMs < 3600))
+          ? 1.0
+          : (!isEco && ptrX > -5000 ? 0.20 : 0.0);
+        bgLightPresence += (targetBgLight - bgLightPresence) * Math.min(1, dt * (targetBgLight > bgLightPresence ? 7.5 : 1.2));
+
+        // Single-source-of-truth cursor & black hole tracking (zero desync between WebGL and 2D!)
+        if (ptrX > -5000) {
+          const track = Math.min(1, dt * 16.0);
+          smoothPtrX += (ptrX - smoothPtrX) * track;
+          smoothPtrY += (ptrY - smoothPtrY) * track;
+          if (bh.state === 'holding' || bh.state === 'pending') {
+            bh.x = smoothPtrX;
+            bh.y = smoothPtrY;
+          }
+          bgLightX = smoothPtrX / W;
+          bgLightY = smoothPtrY / H;
+        }
+        ptrSpeed *= Math.exp(-3.9 * dt);
+
+        // Black hole charge / release envelope
+        if (bh.state === 'holding' && !isEco) {
+          bh.charge = Math.min(1.0, Math.max(0, nowMs - bh.holdStartMs) / 1300);
+          bh.strength += (Math.min(1.0, 0.28 + bh.charge * 0.72) - bh.strength) * Math.min(1, dt * 6.5);
+          bh.radius = 18 + bh.strength * 20; // 18..38px crisp event horizon
+          bh.spin += dt * (1.2 + bh.charge * 1.4);
+          releaseAlpha = 0;
+        } else {
+          bh.charge *= Math.exp(-3.4 * dt);
+          if (bh.charge < 0.004) bh.charge = 0;
+          bh.strength *= Math.exp(-3.2 * dt);
+          if (bh.strength < 0.004) {
+            bh.strength = 0;
+            bh.radius = 0;
+          } else {
+            bh.radius = 14 + bh.strength * 24;
+            bh.spin += dt * (0.9 + bh.strength * 1.1);
+          }
+          releaseAlpha *= Math.exp(-1.15 * dt);
+          if (releaseAlpha < 0.004) {
+            releaseAlpha = 0;
+            if (bh.state === 'releasing') bh.state = 'idle';
+          }
+        }
+
+        // Audio smoothing (disabled in Eco)
+        if (isEco || (nowMs - lastAudioMs) > 650) {
+          rawBass = 0;
+          rawMid = 0;
+        }
+        const aSens = cfg.audioSensitivity;
+        audioBass += (rawBass * aSens - audioBass) * Math.min(1, dt * (rawBass > audioBass ? 14 : 4.5));
+        audioMid += (rawMid * aSens - audioMid) * Math.min(1, dt * (rawMid > audioMid ? 12 : 4.5));
+
+        // Ripples
+        for (let i = ripples.length - 1; i >= 0; i--) {
+          const rp = ripples[i];
+          rp.life += dt;
+          rp.radius += rp.speed * dt;
+          if (rp.life >= rp.maxLife || rp.radius >= rp.maxRadius) ripples.splice(i, 1);
+        }
+
+        // Stars (dt-scaled + lightweight sin/cos flow drift when plugged in)
+        const flowAmp = isEco ? 0 : 2.6;
+        for (let i = 0; i < stars.length; i++) {
+          const s = stars[i];
+          if (s.swallowState === 1) {
+            s.swallowAlpha -= dt * 5.2;
+            if (s.swallowAlpha <= 0) {
+              respawnStarAwayFromBh(s);
+            } else {
+              // Drift inward smoothly while vanishing into horizon
+              s.ox += (bh.x - (s.x + parX * s.depth + s.ox)) * Math.min(1, dt * 8.0);
+              s.oy += (bh.y - (s.y + parY * s.depth + s.oy)) * Math.min(1, dt * 8.0);
+              s.rx = s.x + parX * s.depth + s.ox;
+              s.ry = s.y + parY * s.depth + s.oy;
+              continue;
+            }
+          } else if (s.swallowState === 2) {
+            s.swallowAlpha += dt * 1.15;
+            if (s.swallowAlpha >= 1) {
+              s.swallowAlpha = 1;
+              s.swallowState = 0;
+            }
+          }
+
+          let fx = 0, fy = 0;
+          if (flowAmp > 0) {
+            const ang = (Math.sin(s.x * 0.0018 + simSec * 0.22) + Math.cos(s.y * 0.0018 - simSec * 0.18)) * 0.9;
+            fx = Math.cos(ang) * flowAmp * s.depth * 0.45;
+            fy = Math.sin(ang) * flowAmp * s.depth * 0.45;
+          }
+
+          s.x += (s.vx + fx) * dt;
+          s.y += (s.vy + fy) * dt;
+
+          // Only wrap when not actively displaced deep into the black hole (prevents sudden cross-screen snap)
+          const heldOffset = (s.ox * s.ox + s.oy * s.oy) > 1600;
+          if (!heldOffset) {
+            if (s.y < -6) s.y = H + 6;
+            else if (s.y > H + 6) s.y = -6;
+            if (s.x < -6) s.x = W + 6;
+            else if (s.x > W + 6) s.x = -6;
+          }
+
+          const baseX = s.x + parX * s.depth;
+          const baseY = s.y + parY * s.depth;
+          if (!isEco) {
+            applyPhysics(s, baseX, baseY, 270, 175, 58, false, dt);
+          } else {
+            s.ox *= Math.exp(-3.0 * dt);
+            s.oy *= Math.exp(-3.0 * dt);
+            s.boost *= Math.exp(-2.5 * dt);
+          }
+          s.rx = baseX + s.ox;
+          s.ry = baseY + s.oy;
+        }
+
+        // Constellation nodes (dt-scaled + flow drift)
+        for (let i = 0; i < nodes.length; i++) {
+          const n = nodes[i];
+          let fx = 0, fy = 0;
+          if (!isEco) {
+            const ang = (Math.sin(n.x * 0.0016 - simSec * 0.19) + Math.cos(n.y * 0.0016 + simSec * 0.21)) * 0.7;
+            fx = Math.cos(ang) * 4.2;
+            fy = Math.sin(ang) * 4.2;
+          }
+          n.x += (n.vx + fx) * dt;
+          n.y += (n.vy + fy) * dt;
+
+          if (n.x < W * 0.22) { n.x = W * 0.22; n.vx = Math.abs(n.vx); }
+          if (n.x > W + 20) { n.x = W + 20; n.vx = -Math.abs(n.vx); }
+          if (n.y < -20) n.y = H + 18;
+          else if (n.y > H + 20) n.y = -18;
+
+          const baseX = n.x + parX * n.depth;
+          const baseY = n.y + parY * n.depth;
+          if (!isEco) {
+            applyPhysics(n, baseX, baseY, 310, 200, 68, true, dt);
+          } else {
+            n.ox *= Math.exp(-3.0 * dt);
+            n.oy *= Math.exp(-3.0 * dt);
+            n.boost *= Math.exp(-2.5 * dt);
+            n.horizonFade = 1;
+          }
+          n.rx = baseX + n.ox;
+          n.ry = baseY + n.oy;
+        }
+
+        // Meteors (plugged-in only, dt-scaled)
+        if (!isEco) {
+          if (simSec >= nextMeteorAt) spawnMeteor(simSec);
+          for (let i = meteors.length - 1; i >= 0; i--) {
+            const m = meteors[i];
+            m.life += dt;
+            if (m.life >= m.maxLife) { meteors.splice(i, 1); continue; }
+            m.x += m.dx * m.speed * dt;
+            m.y += m.dy * m.speed * dt;
+          }
+
+          // Stardust wake sparks (dt-scaled)
+          for (let i = wakePool.length - 1; i >= 0; i--) {
+            const p = wakePool[i];
+            p.life += dt;
+            if (p.life >= p.maxLife) { wakePool.splice(i, 1); continue; }
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+            const drag = Math.exp(-2.0 * dt);
+            p.vx *= drag;
+            p.vy *= drag;
+          }
+        }
+      }
+
+      // ================================================================
+      // BACKGROUND RENDERER
+      // ================================================================
+      function renderBackground() {
+        if (!useFallbackBg && gl && glProg && activeTex) {
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, activeTex);
+          gl.uniform1i(U.u_tex, 0);
+          gl.uniform2f(U.u_res, bgCanvas.width, bgCanvas.height);
+          gl.uniform2f(U.u_texSize, activeTexSize[0], activeTexSize[1]);
+          gl.uniform2f(U.u_mouse, bgLightX, bgLightY);
+          gl.uniform1f(U.u_lightPres, bgLightPresence);
+          gl.uniform1f(U.u_lightInt, cfg.lightIntensity);
+          gl.uniform1f(U.u_lightRad, cfg.lightRadius);
+          gl.uniform1f(U.u_ambient, cfg.ambientBrightness);
+          gl.uniform1f(U.u_audioBass, audioBass);
+          gl.uniform1f(U.u_mode, activeTexIdx >= 0 ? activeTexIdx : 0);
+          gl.uniform1f(U.u_eco, isEco ? 1.0 : 0.0);
+          gl.uniform1f(U.u_violetMix, cfg.starColorMix);
+
+          const minDim = Math.max(Math.min(W, H), 1);
+          gl.uniform2f(U.u_bhPos, bh.x / W, bh.y / H);
+          gl.uniform1f(U.u_bhRadius, bh.radius / minDim);
+          gl.uniform1f(U.u_bhStrength, isEco ? 0.0 : bh.strength);
+          gl.uniform1f(U.u_bhTilt, bh.tilt);
+          gl.uniform1f(U.u_bhTime, bh.spin);
+
+          if (!isEco && ripples.length >= 1) {
+            const r0 = ripples[ripples.length - 1];
+            const a0 = Math.pow(1.0 - r0.life / r0.maxLife, 1.4) * Math.min(1.2, r0.strength);
+            gl.uniform4f(U.u_rip0, r0.x / W, r0.y / H, r0.radius / H, a0);
+          } else {
+            gl.uniform4f(U.u_rip0, 0, 0, 0, 0);
+          }
+          if (!isEco && ripples.length >= 2) {
+            const r1 = ripples[ripples.length - 2];
+            const a1 = Math.pow(1.0 - r1.life / r1.maxLife, 1.4) * Math.min(1.2, r1.strength);
+            gl.uniform4f(U.u_rip1, r1.x / W, r1.y / H, r1.radius / H, a1);
+          } else {
+            gl.uniform4f(U.u_rip1, 0, 0, 0, 0);
+          }
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        } else if (useFallbackBg) {
+          const rad = Math.round(Math.min(W, H) * 0.38 * cfg.lightRadius);
+          const x = Math.round(bgLightX * W);
+          const y = Math.round(bgLightY * H);
+          const a = isEco ? 0 : Math.max(0, Math.min(0.85, bgLightPresence * cfg.lightIntensity * 0.72));
+          const mask = a > 0.01
+            ? `radial-gradient(circle ${rad}px at ${x}px ${y}px, rgba(255,255,255,${a.toFixed(3)}) 0%, rgba(255,255,255,${(a * 0.45).toFixed(3)}) 45%, rgba(255,255,255,0) 100%)`
+            : 'none';
+          bgFbLit.style.webkitMaskImage = mask;
+          bgFbLit.style.maskImage = mask;
+        }
+      }
+
+      // ================================================================
+      // 2D FOREGROUND RENDERER (Proper Event Horizon Occlusion & Batched Links!)
+      // Order: BG (with lensing + back accretion) -> halo -> stars -> nodes/links
+      //        -> Event Horizon core + front accretion arc -> meteors -> sparks -> ripples
+      // ================================================================
+      const BUCKET_ALPHAS = [0.16, 0.30, 0.48, 0.68];
+      const FAMILY_RGB = ['218, 228, 238', '182, 210, 232', '183, 167, 246'];
+      // Reusable buffers (zero per-frame GC allocation)
+      const starLinesNear = [];
+      const starLinesFar = [];
+
+      function renderFrame() {
+        renderBackground();
+
+        // Always clear physical backing store pixels & re-assert DPR transform
+        // (protects against transform reset after any GPU process hiccup!)
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+        ctx.lineCap = 'butt';
+        ctx.globalAlpha = 1.0;
+        const crispPx = 1.0 / DPR;
+        const brightMul = cfg.starBrightness;
+        const audioEnergy = Math.min(1.0, audioBass * 0.65 + audioMid * 0.35);
+
+        // 1. Subtle audio ambient glow (plugged-in only)
+        if (!isEco && audioEnergy > 0.04) {
+          const glowSz = W * (0.48 + audioBass * 0.14);
+          ctx.globalAlpha = Math.min(0.32, audioEnergy * 0.28);
+          ctx.drawImage(spCursorHalo, W * 0.72 - glowSz * 0.5, H * 0.44 - glowSz * 0.5, glowSz, glowSz);
+          ctx.globalAlpha = 1.0;
+        }
+
+        // 2. Restrained cursor halo (idle/hover only, plugged-in only)
+        if (!isEco && ptrPresence > 0.015 && smoothPtrX > -5000 && bh.strength < 0.1) {
+          const haloSz = 165 + Math.min(ptrSpeed * 1.2, 40);
+          ctx.globalAlpha = 0.20 * ptrPresence;
+          ctx.drawImage(spCursorHalo, smoothPtrX - haloSz * 0.5, smoothPtrY - haloSz * 0.5, haloSz, haloSz);
+          ctx.globalAlpha = 1.0;
+        }
+
+        // 3. 3-Layer Starfield & Star-to-Cursor Threads
+        // IMPORTANT: draw single-segment strokes (beginPath/moveTo/lineTo/stroke) — NEVER multi-subpath batching!
+        // Multi-subpath batching triggers a severe Skia D3D11 GPU path-atlas memory leak on Intel 0x0000A7AC.
+        const starWebR = 205;
+        const starWebR2 = starWebR * starWebR;
+        const showStarWeb = !isEco && bh.state !== 'holding' && bh.strength < 0.15 && ptrPresence > 0.02 && smoothPtrX > -5000;
+        starLinesNear.length = 0;
+        starLinesFar.length = 0;
+
+        for (let i = 0; i < stars.length; i++) {
+          const s = stars[i];
+          const sx = s.rx;
+          const sy = s.ry;
+          const leftAtten = sx < W * 0.27 ? (0.34 + 0.66 * Math.max(0, sx / (W * 0.27))) : 1.0;
+          const tw = 1.0 - s.twinkleAmp * 0.5 + s.twinkleAmp * 0.5 * Math.sin(simSec * s.twinkleSpeed + s.phase);
+          const audioBoost = s.isHero ? (audioBass * 0.42 + audioMid * 0.18) : (s.isMedium ? audioMid * 0.16 : 0);
+          const alpha = Math.max(0.0, Math.min(1.0, (s.baseAlpha * tw + s.boost * 0.52 + audioBoost) * brightMul * leftAtten * s.swallowAlpha));
+          if (alpha <= 0.02) continue;
+
+          if (showStarWeb && (s.isHero || s.isMedium) && s.swallowState === 0) {
+            const d2 = (sx - smoothPtrX) * (sx - smoothPtrX) + (sy - smoothPtrY) * (sy - smoothPtrY);
+            if (d2 < starWebR2) {
+              if (d2 < starWebR2 * 0.36) starLinesNear.push(sx, sy);
+              else starLinesFar.push(sx, sy);
+            }
+          }
+
+          const swallowShrink = s.swallowState === 1 ? Math.max(0.35, s.swallowAlpha) : 1.0;
+          const scalePulse = (1.0 + s.boost * 0.28 + (s.isHero ? audioBass * 0.34 : 0)) * swallowShrink;
+          const isColored = s.colorRank < cfg.starColorMix;
+          const sz = s.drawSize * scalePulse * (isColored ? 1.12 : 1.0);
+          const activeSprite = isColored ? s.colorSprite : s.sprite;
+          ctx.globalAlpha = alpha;
+          ctx.drawImage(activeSprite, sx - sz * 0.5, sy - sz * 0.5, sz, sz);
+        }
+        ctx.globalAlpha = 1.0;
+
+        if (starLinesFar.length || starLinesNear.length) {
+          ctx.lineWidth = crispPx * 1.1;
+          if (starLinesFar.length) {
+            ctx.strokeStyle = `rgba(196, 220, 238, ${(0.16 * ptrPresence).toFixed(3)})`;
+            for (let i = 0; i < starLinesFar.length; i += 2) {
+              ctx.beginPath();
+              ctx.moveTo(starLinesFar[i], starLinesFar[i + 1]);
+              ctx.lineTo(smoothPtrX, smoothPtrY);
+              ctx.stroke();
+            }
+          }
+          if (starLinesNear.length) {
+            ctx.strokeStyle = `rgba(216, 232, 246, ${(0.34 * ptrPresence).toFixed(3)})`;
+            for (let i = 0; i < starLinesNear.length; i += 2) {
+              ctx.beginPath();
+              ctx.moveTo(starLinesNear[i], starLinesNear[i + 1]);
+              ctx.lineTo(smoothPtrX, smoothPtrY);
+              ctx.stroke();
+            }
+          }
+        }
+
+        // 4. Batched Constellation Threads (anti-spiderweb maxLinks=3 + wrap guard + horizon fade)
+        const maxDist = Math.min(W, H) * 0.19;
+        const maxDist2 = maxDist * maxDist;
+        const wrapX = W * 0.48;
+        const wrapY = H * 0.48;
+        const maxLinks = isEco ? 2 : 3;
+        const audioLineBoost = audioEnergy * 0.22;
+
+        nodeLinkCounts.fill(0);
+        for (let c = 0; c < COLOR_FAMILIES; c++) {
+          for (let b = 0; b < LINK_BUCKETS; b++) linkBuckets[c][b].length = 0;
+        }
+
+        for (let i = 0; i < nodes.length; i++) {
+          if (nodeLinkCounts[i] >= maxLinks) continue;
+          const a = nodes[i];
+          if (a.horizonFade <= 0.08) continue;
+          for (let j = i + 1; j < nodes.length; j++) {
+            if (nodeLinkCounts[j] >= maxLinks) continue;
+            const b = nodes[j];
+            if (b.horizonFade <= 0.08) continue;
+
+            const dx = a.rx - b.rx;
+            const dy = a.ry - b.ry;
+            if (Math.abs(dx) > wrapX || Math.abs(dy) > wrapY) continue;
+            const d2 = dx * dx + dy * dy;
+            if (d2 >= maxDist2) continue;
+
+            // Prevent lines crossing right through the black hole core
+            if (bh.strength > 0.08) {
+              const mx = (a.rx + b.rx) * 0.5 - bh.x;
+              const my = (a.ry + b.ry) * 0.5 - bh.y;
+              if (mx * mx + my * my < (bh.radius * 1.45) * (bh.radius * 1.45)) continue;
+            }
+
+            const dist = Math.sqrt(d2);
+            const edgeFade = Math.max(0, Math.min(1, ((a.rx + b.rx) * 0.5 - W * 0.22) / (W * 0.24)));
+            const boostMix = Math.max(a.boost, b.boost) * 0.28;
+            const hFade = Math.min(a.horizonFade, b.horizonFade);
+            const alpha = (1.0 - dist / maxDist) * ((isEco ? 0.22 : 0.30) + boostMix + audioLineBoost) * edgeFade * hFade;
+            if (alpha <= 0.025) continue;
+
+            const aCol = a.colorRank < cfg.starColorMix;
+            const bCol = b.colorRank < cfg.starColorMix;
+            const fam = (aCol || bCol) ? 2 : (a.isIce ? 1 : 0);
+            const bk = alpha < 0.22 ? 0 : (alpha < 0.38 ? 1 : (alpha < 0.56 ? 2 : 3));
+            linkBuckets[fam][bk].push(a.rx, a.ry, b.rx, b.ry);
+            nodeLinkCounts[i]++;
+            nodeLinkCounts[j]++;
+            if (nodeLinkCounts[i] >= maxLinks) break;
+          }
+        }
+
+        // Individual single-segment strokes avoid Intel D3D11 Skia multi-subpath atlas leak!
+        ctx.lineWidth = crispPx * 1.15;
+        for (let c = 0; c < COLOR_FAMILIES; c++) {
+          const rgb = FAMILY_RGB[c];
+          for (let b = 0; b < LINK_BUCKETS; b++) {
+            const segs = linkBuckets[c][b];
+            if (segs.length === 0) continue;
+            ctx.strokeStyle = `rgba(${rgb}, ${BUCKET_ALPHAS[b]})`;
+            for (let k = 0; k < segs.length; k += 4) {
+              ctx.beginPath();
+              ctx.moveTo(segs[k], segs[k + 1]);
+              ctx.lineTo(segs[k + 2], segs[k + 3]);
+              ctx.stroke();
+            }
+          }
+        }
+
+        // Cursor-to-node threads (plugged-in hover only, individual strokes for GPU stability)
+        if (!isEco && ptrPresence > 0.02 && smoothPtrX > -5000 && bh.state !== 'holding' && bh.strength < 0.15) {
+          const nodeWebR = 260;
+          const nodeWebR2 = nodeWebR * nodeWebR;
+          ctx.lineWidth = crispPx * 1.28;
+          ctx.strokeStyle = `rgba(226, 236, 246, ${(0.48 * ptrPresence).toFixed(3)})`;
+          for (let i = 0; i < nodes.length; i++) {
+            const n = nodes[i];
+            const dx = n.rx - smoothPtrX;
+            const dy = n.ry - smoothPtrY;
+            if (dx * dx + dy * dy < nodeWebR2 && n.rx > W * 0.16) {
+              ctx.beginPath();
+              ctx.moveTo(n.rx, n.ry);
+              ctx.lineTo(smoothPtrX, smoothPtrY);
+              ctx.stroke();
+            }
+          }
+        }
+
+        // Constellation nodes
+        for (let i = 0; i < nodes.length; i++) {
+          const n = nodes[i];
+          const edgeFade = Math.max(0, Math.min(1, (n.rx - W * 0.22) / (W * 0.21)));
+          const pulse = 0.55 + 0.45 * Math.sin(simSec * n.twinkle + n.phase);
+          const alpha = Math.min(1.0, (0.38 + 0.50 * pulse + n.boost * 0.46 + audioMid * 0.22) * brightMul * edgeFade * n.horizonFade);
+          if (alpha <= 0.015) continue;
+          const nColored = n.colorRank < cfg.starColorMix;
+          const sz = n.drawSize * (1.0 + n.boost * 0.25 + audioBass * 0.18) * (nColored ? 1.12 : 1.0);
+          const nSprite = nColored ? n.colorSprite : n.sprite;
+          ctx.globalAlpha = alpha;
+          ctx.drawImage(nSprite, n.rx - sz * 0.5, n.ry - sz * 0.5, sz, sz);
+        }
+        ctx.globalAlpha = 1.0;
+
+        // 4.5 Stardust Wake Sparks (drawn BEFORE event horizon mask so sparks never cover the black core)
+        if (!isEco && wakePool.length > 0) {
+          for (let i = 0; i < wakePool.length; i++) {
+            const p = wakePool[i];
+            const prog = p.life / p.maxLife;
+            const env = prog < 0.14 ? (prog / 0.14) : Math.pow(1.0 - (prog - 0.14) / 0.86, 1.55);
+            const alpha = env * (0.72 + 0.28 * Math.sin(simSec * 11 + p.phase)) * 0.88 * brightMul;
+            if (alpha <= 0.015) continue;
+            ctx.globalAlpha = alpha;
+            ctx.drawImage(p.sprite, p.x - p.size * 0.5, p.y - p.size * 0.5, p.size, p.size);
+          }
+          ctx.globalAlpha = 1.0;
+        }
+
+        // 5. EVENT HORIZON CORE OCCLUSION + PRE-BAKED FRONT ACCRETION DISK SPRITE
+        // Zero per-frame createLinearGradient / save / scale / rotate -> GPU-safe!
+        if (!isEco && bh.strength > 0.01 && bh.radius > 1 && bh.x > -5000) {
+          const coreDraw = bh.radius * 3.85;
+          ctx.globalAlpha = Math.min(1.0, bh.strength * 2.4);
+          ctx.drawImage(spEventHorizon, bh.x - coreDraw * 0.5, bh.y - coreDraw * 0.5, coreDraw, coreDraw);
+
+          const diskDraw = bh.radius * 5.2;
+          const diskSpr = cfg.starColorMix > 0.02 ? spDiskFrontViolet : spDiskFrontSilver;
+          ctx.globalAlpha = Math.min(1.0, bh.strength);
+          ctx.drawImage(diskSpr, bh.x - diskDraw * 0.5, bh.y - diskDraw * 0.5, diskDraw, diskDraw);
+          ctx.globalAlpha = 1.0;
+        }
+
+        // 6. Meteors with stepped fading segments (ZERO per-frame createLinearGradient!)
+        if (!isEco && meteors.length > 0) {
+          const METEOR_STEPS = 4;
+          const METEOR_ALPHAS = [0.90, 0.58, 0.30, 0.11];
+          ctx.lineWidth = crispPx * 1.45;
+          for (let i = 0; i < meteors.length; i++) {
+            const m = meteors[i];
+            const env = Math.sin((m.life / m.maxLife) * Math.PI);
+            const seg = m.length / METEOR_STEPS;
+            for (let s = 0; s < METEOR_STEPS; s++) {
+              const x0 = m.x - m.dx * (seg * s);
+              const y0 = m.y - m.dy * (seg * s);
+              const x1 = m.x - m.dx * (seg * (s + 1));
+              const y1 = m.y - m.dy * (seg * (s + 1));
+              ctx.strokeStyle = `rgba(226, 236, 248, ${(env * METEOR_ALPHAS[s]).toFixed(3)})`;
+              ctx.beginPath();
+              ctx.moveTo(x0, y0);
+              ctx.lineTo(x1, y1);
+              ctx.stroke();
+            }
+
+            ctx.globalAlpha = env * 0.95;
+            ctx.drawImage(spStarBright, m.x - 4.5, m.y - 4.5, 9, 9);
+            ctx.globalAlpha = 1.0;
+          }
+        }
+
+        // 8. Tapered Click Ripples (lineWidth & alpha fade together)
+        for (let i = 0; i < ripples.length; i++) {
+          const rp = ripples[i];
+          const prog = rp.life / rp.maxLife;
+          const fade = Math.pow(1.0 - prog, 1.6);
+          const alpha = fade * (isEco ? 0.35 : 0.62);
+          if (alpha <= 0.015) continue;
+
+          ctx.strokeStyle = `rgba(232, 240, 248, ${alpha.toFixed(3)})`;
+          ctx.lineWidth = Math.max(0.6, crispPx * (1.8 * fade + 0.4));
+          ctx.beginPath();
+          ctx.arc(rp.x, rp.y, rp.radius, 0, Math.PI * 2);
+          ctx.stroke();
+
+          if (!isEco && rp.radius > 20) {
+            ctx.strokeStyle = cfg.starColorMix > 0.02
+              ? `rgba(173, 156, 243, ${(alpha * 0.54).toFixed(3)})`
+              : `rgba(176, 206, 228, ${(alpha * 0.46).toFixed(3)})`;
+            ctx.lineWidth = Math.max(0.5, crispPx * (1.1 * fade + 0.3));
+            ctx.beginPath();
+            ctx.arc(rp.x, rp.y, rp.radius * 0.78, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+        }
+      }
+
+      // ================================================================
+      // FIXED TIMESTEP ACCUMULATOR LOOP (zero 144Hz -> 48fps bug + full stop when paused)
+      // ================================================================
+      let rafId = 0;
+      let lastTs = 0;
+      let accMs = 0;
+
+      function tick(ts) {
+        rafId = 0;
+        if (isLivelyPaused || isPageHidden) return;
+
+        const targetFps = isEco ? 30 : 60;
+        const stepMs = 1000 / targetFps;
+        const rawDtMs = lastTs ? Math.min(Math.max(ts - lastTs, 0), 250) : stepMs;
+        lastTs = ts;
+        accMs = Math.min(accMs + rawDtMs, stepMs * 3);
+
+        if (accMs >= stepMs) {
+          const dtSec = stepMs * 0.001;
+          while (accMs >= stepMs) {
+            updateSim(dtSec, ts);
+            accMs -= stepMs;
+          }
+          renderFrame();
+        }
+        rafId = requestAnimationFrame(tick);
+      }
+
+      function syncLoopState() {
+        if (isLivelyPaused || isPageHidden) {
+          if (rafId) {
+            cancelAnimationFrame(rafId);
+            rafId = 0;
+          }
+        } else if (!rafId) {
+          lastTs = 0;
+          accMs = 0;
+          rafId = requestAnimationFrame(tick);
+        }
+      }
+
+      // Debug hook for automated verification (read-only telemetry, zero side effects)
+      window.__OG_STATS__ = () => ({
+        version: '2.1.0',
+        isEco,
+        isCharging,
+        powerMode: cfg.powerMode,
+        bhState: bh.state,
+        bhX: Math.round(bh.x * 10) / 10,
+        bhY: Math.round(bh.y * 10) / 10,
+        bhRadius: Math.round(bh.radius * 10) / 10,
+        bhStrength: Math.round(bh.strength * 1000) / 1000,
+        activeTexIdx,
+        useFallbackBg,
+        swallowingCount: stars.filter((s) => s.swallowState === 1).length,
+        fadingInCount: stars.filter((s) => s.swallowState === 2).length,
+        starsInsideCore: bh.radius > 0 ? stars.filter((s) => s.swallowState === 0 && Math.hypot(s.rx - bh.x, s.ry - bh.y) < bh.radius * 0.92).length : 0,
+        starsWithin300: bh.x > -5000 ? stars.filter((s) => Math.hypot(s.rx - bh.x, s.ry - bh.y) < 300).length : 0,
+        meteors: meteors.length,
+        wakePool: wakePool.length,
+        ripples: ripples.length,
+        dpr: DPR
+      });
+
+      syncLoopState();
+    })();
+  </script>
+</body>
+</html>

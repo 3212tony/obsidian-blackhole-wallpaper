@@ -1,0 +1,86 @@
+{
+  "powerMode": {
+    "type": "dropdown",
+    "value": 0,
+    "text": "Power Mode (電源模式)",
+    "items": [
+      "Auto (插電高效 / 電池省電)",
+      "Eco (省電模式 30fps)",
+      "Performance (高效能 60fps)"
+    ]
+  },
+  "bgStyle": {
+    "type": "dropdown",
+    "value": 0,
+    "text": "Background Relief (5K 實景/浮雕背景)",
+    "items": [
+      "Obsidian Ridge 5K (lm638p 暗黑浮雕・預設)",
+      "Aerial Canyon 5K (ogwe25 俯拍立體峽谷)",
+      "Classic Relief 5K (l8rjvr 原版黑曜石)"
+    ]
+  },
+  "lightIntensity": {
+    "type": "slider",
+    "min": 0,
+    "max": 180,
+    "tick": 10,
+    "value": 80,
+    "text": "Cursor Light Intensity (滑鼠照亮強度)"
+  },
+  "lightRadius": {
+    "type": "slider",
+    "min": 50,
+    "max": 160,
+    "tick": 10,
+    "value": 105,
+    "text": "Cursor Light Radius (滑鼠照明範圍)"
+  },
+  "ambientBrightness": {
+    "type": "slider",
+    "min": 15,
+    "max": 120,
+    "tick": 5,
+    "value": 45,
+    "text": "Ambient Dark Tone (平時背景暗調亮度)"
+  },
+  "starBrightness": {
+    "type": "slider",
+    "min": 30,
+    "max": 180,
+    "tick": 10,
+    "value": 120,
+    "text": "Star Brightness (星光亮度)"
+  },
+  "starColorMix": {
+    "type": "slider",
+    "min": 0,
+    "max": 100,
+    "tick": 2,
+    "value": 8,
+    "text": "Purple Starlight Accent (紫色微彩星光比例 %)"
+  },
+  "vortexStrength": {
+    "type": "slider",
+    "min": 0,
+    "max": 150,
+    "tick": 25,
+    "value": 100,
+    "text": "Black Hole Vortex (長按黑洞引力)"
+  },
+  "audioSensitivity": {
+    "type": "slider",
+    "min": 0,
+    "max": 150,
+    "tick": 25,
+    "value": 100,
+    "text": "Audio Reactive Pulse (音樂律動靈敏度)"
+  },
+  "parallaxStrength": {
+    "type": "slider",
+    "min": 0,
+    "max": 150,
+    "tick": 25,
+    "value": 100,
+    "text": "3D Parallax Depth (三層景深視差)"
+  }
+}
